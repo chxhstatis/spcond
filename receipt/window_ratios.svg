@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="402" viewBox="0 0 720 402">
+<title>Window-local neighbourhood ratio for a fixed public cluster pair</title>
+<rect width="720" height="402" fill="white"/><g font-family="sans-serif" fill="#222">
+<text x="18" y="30" font-size="20">GSM7780153: cluster 1 → 2</text>
+<text x="18" y="52" font-size="14">Central 64,000 cells; dots are observed ratios, not conditional effect estimates.</text>
+<text x="18" y="80">Window</text><text x="154" y="80">0</text><text x="500" y="80">Ratio</text><text x="605" y="80">N3c p</text>
+<line x1="475.00" x2="475.00" y1="84" y2="369" stroke="#aaa" stroke-dasharray="4"/>
+<line x1="160" x2="305.49" y1="102" y2="102" stroke="#aac4c9"/><circle cx="305.49" cy="102" r="5" fill="#126979"/>
+<text x="18" y="107">1 (n=8,000)</text><text x="500" y="107">0.4619</text><text x="605" y="107">1.000</text>
+<line x1="160" x2="270.98" y1="136" y2="136" stroke="#aac4c9"/><circle cx="270.98" cy="136" r="5" fill="#126979"/>
+<text x="18" y="141">2 (n=8,000)</text><text x="500" y="141">0.3523</text><text x="605" y="141">1.000</text>
+<line x1="160" x2="225.86" y1="170" y2="170" stroke="#aac4c9"/><circle cx="225.86" cy="170" r="5" fill="#126979"/>
+<text x="18" y="175">3 (n=8,000)</text><text x="500" y="175">0.2091</text><text x="605" y="175">1.000</text>
+<line x1="160" x2="191.10" y1="204" y2="204" stroke="#aac4c9"/><circle cx="191.10" cy="204" r="5" fill="#126979"/>
+<text x="18" y="209">4 (n=8,000)</text><text x="500" y="209">0.0987</text><text x="605" y="209">1.000</text>
+<line x1="160" x2="224.83" y1="238" y2="238" stroke="#aac4c9"/><circle cx="224.83" cy="238" r="5" fill="#126979"/>
+<text x="18" y="243">5 (n=8,000)</text><text x="500" y="243">0.2058</text><text x="605" y="243">1.000</text>
+<line x1="160" x2="231.62" y1="272" y2="272" stroke="#aac4c9"/><circle cx="231.62" cy="272" r="5" fill="#126979"/>
+<text x="18" y="277">6 (n=8,000)</text><text x="500" y="277">0.2274</text><text x="605" y="277">1.000</text>
+<text x="18" y="311">7 (n=8,000)</text><text x="500" y="311">NA</text><text x="605" y="311">NA</text>
+<line x1="160" x2="265.41" y1="340" y2="340" stroke="#aac4c9"/><circle cx="265.41" cy="340" r="5" fill="#126979"/>
+<text x="18" y="345">8 (n=8,000)</text><text x="500" y="345">0.3347</text><text x="605" y="345">1.000</text>
+<text x="18" y="392" font-size="13">Dashed line: ratio = 1. ACAT p = 0.997500. One section; windows are not patients.</text></g></svg>

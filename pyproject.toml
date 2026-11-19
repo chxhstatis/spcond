@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spcond"
+version = "0.3.0"
+description = "Calibrated tests for spatial niches and their change along disease axes in imaging-based spatial transcriptomics"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = ["numpy", "scipy", "pandas", "scikit-learn"]
+
+[project.optional-dependencies]
+io = ["h5py"]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["spcond"]
