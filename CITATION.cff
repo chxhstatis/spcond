@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use spcond in your research, please cite this software and the accompanying manuscript."
+type: software
+title: "spcond: Conditional spatial inference for cellular micro-niches in imaging-based spatial transcriptomics"
+version: "0.4.0"
+date-released: "2026-12-06"
+license: MIT
+repository-code: "https://github.com/chxhstatis/spcond"
+authors:
+  - family-names: Zhang
+    given-names: Tianci
+    affiliation: "State Key Laboratory of Oral Diseases, National Clinical Research Center for Oral Diseases, West China Hospital of Stomatology, Sichuan University, Chengdu, China"
+  - family-names: Mo
+    given-names: Longhui
+    affiliation: "State Key Laboratory of Oral Diseases, National Clinical Research Center for Oral Diseases, West China Hospital of Stomatology, Sichuan University, Chengdu, China"
+  - family-names: Chen
+    given-names: Qianming
+    affiliation: "State Key Laboratory of Oral Diseases, National Clinical Research Center for Oral Diseases, West China Hospital of Stomatology, Sichuan University, Chengdu, China"
+  - family-names: Zeng
+    given-names: Xin
+    affiliation: "State Key Laboratory of Oral Diseases, National Clinical Research Center for Oral Diseases, West China Hospital of Stomatology, Sichuan University, Chengdu, China"
+  - family-names: Xu
+    given-names: Hao
+    affiliation: "State Key Laboratory of Oral Diseases, National Clinical Research Center for Oral Diseases, West China Hospital of Stomatology, Sichuan University, Chengdu, China"
+keywords:
+  - spatial transcriptomics
+  - cellular micro-niches
+  - conditional spatial inference
+  - Xenium
+  - CosMx
+  - MERFISH

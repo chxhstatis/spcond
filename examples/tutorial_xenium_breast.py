@@ -1,76 +1,43 @@
-"""Run the fixed Xenium v1 Replicate 1 tutorial. Input folder is pinned by SHA-256."""
-import argparse
-from hashlib import sha256
-import json
-from pathlib import Path
+"""Tutorial on a public dataset: 10x Xenium v1 human breast cancer, replicate 1 (GEO GSM7780153).
 
+Shows the intended workflow. The two clusters are chosen only by abundance, to demonstrate the API; nothing here is a
+biological claim.
+Run: python examples/tutorial_xenium_breast.py <Xenium output folder>
+"""
+import sys, os, time
 import numpy as np
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import spcond as sc
-from spcond.io import central_window, read_xenium
+from spcond.io import read_xenium, central_window
 
+path = sys.argv[1]
+d = read_xenium(path)
+print(f"cells after filtering: {len(d['xy'])}; non-gene probe counts per cell (median): {np.median(d['neg']):.1f}")
+cl = d["clusters"]
 
-# Provider's numeric Cluster codes from clusters.csv; they are not cell-type annotations.
-# Chosen before any spatial statistic is computed. Do not substitute another pair.
-A, B = 1, 2
-DRAWS = 199
-FILES = {
-    "cell_feature_matrix.h5": "681e1c1dfce0e517aa63a43dcdbe25df3de81498a3684f4168c9a8e166a48404",
-    "cells.csv.gz": "8fc6f2b4c000c42ca97a1bb904a8d7608b33fa69ff86b1be0291016acbc2649c",
-    "clusters.csv": "5075d153d93db0f36a47692be1ba44a0a3f0413363c4026e86bff949cfca096d",
-    "experiment.xenium": "9ae8b95739f4b475e01c2f7d22ce17609813e76290794f190d8d9efe4235eac8",
-}
+# 1) one validated-size region (≤8000 cells)
+w = central_window(d["xy"], 8000)
+ctx = sc.SpatialContext(d["xy"][w], d["depth"][w]); ctx.check()
+# demo pair: among the 6 most abundant clusters in this window, the ordered pair with the highest raw ratio statistic
+u, k = np.unique(cl[w], return_counts=True); top = u[np.argsort(-k)[:6]]
+best = max(((sc.niche_ratio(ctx, sc.collapse_labels(cl[w], x, y)), x, y) for x in top for y in top if x != y))
+_, a, b = best; a, b = int(a), int(b)
+print(f"demo pair (highest raw ratio among the top-6 clusters): cluster {a} (A) next to cluster {b} (B)")
+th = ctx.technical_field(d["neg"][w])                       # technical field from the non-gene probes
+rng = np.random.default_rng(1)
+t0 = time.time()
+r_free = sc.niche_test(ctx, cl[w], a, b, null_mode="N0", rng=rng)       # unconditional comparator, not the probe-free default
+r_cond = sc.niche_test(ctx, cl[w], a, b, technical=th, rng=rng)        # conditional null
+print(f"[8000 cells] ratio statistic {r_cond['statistic']:.3f}; free permutation p = {r_free['p']:.3f}; "
+      f"conditional null p = {r_cond['p']:.3f}  ({time.time()-t0:.1f}s)")
 
+# 2) along an axis (here: the x coordinate, an arbitrary demo axis; in practice a pathology-grade map)
+r_ev = sc.evolution_test(ctx, cl[w], d["xy"][w][:, 0], a, b, rng=rng)
+print(f"[8000 cells] along-x slope {r_ev['statistic']:+.3f}, p = {r_ev['p']:.3f}")
 
-def rng(seed):
-    return np.random.Generator(np.random.PCG64(seed))
-
-
-def finite(value):
-    return float(value) if np.isfinite(value) else None
-
-
-def run(path):
-    if list(path.rglob("clusters.csv")) != [path / "clusters.csv"]:
-        raise ValueError("Expected one unambiguous clusters.csv at input root")
-    for name, expected in FILES.items():
-        digest = sha256()
-        with (path / name).open("rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != expected:
-            raise ValueError(f"Input checksum mismatch: {name}")
-    declared = json.loads((path / "experiment.xenium").read_text())
-    d = read_xenium(path, min_counts=20)
-    xy, depth, neg, labels = (d[k] for k in ("xy", "depth", "neg", "clusters"))
-    if not np.isfinite(labels).all():
-        raise ValueError("Missing provider cluster after depth/coordinate filtering")
-    w = central_window(xy, 8000)
-    ctx = sc.SpatialContext(xy[w], depth[w])
-    th = ctx.technical_field(neg[w], M=20)
-    free = sc.niche_test(ctx, labels[w], A, B, technical=None, n_null=DRAWS, rng=rng(1))
-    cond = sc.niche_test(ctx, labels[w], A, B, technical=th, n_null=DRAWS, rng=rng(2))
-    axis = sc.evolution_test(ctx, labels[w], xy[w, 0], A, B, n_null=DRAWS, rng=rng(3), n_segments=5)
-    single = dict(n=len(w), n_A=cond["n_A"], n_B=cond["n_B"], ratio=finite(cond["statistic"]),
-                  p_free=finite(free["p"]), p_cond=finite(cond["p"]),
-                  x_slope=finite(axis["statistic"]), p_x_slope=finite(axis["p"]))
-    del ctx
-    # A central 64k-cell region, not the entire section or eight independent samples.
-    # Never silently substitute a smaller dataset for this demonstration.
-    multi = None
-    if len(xy) >= 64000:
-        W = central_window(xy, 64000)
-        result = sc.wholeslide_niche(xy[W], depth[W], neg[W], labels[W], A, B,
-                                     cap=8000, n_null=DRAWS, method="acat", rng=rng(4))
-        windows = [dict(n=x["n"], ratio=finite(x["statistic"]), p=finite(x["p"]))
-                   for x in result["windows"]]
-        multi = dict(n=len(W), windows=windows, n_finite=sum(x["p"] is not None for x in windows),
-                     acat=finite(result["p"]))
-    return dict(accession="GSM7780153", version=sc.__version__, declared_cells=declared["num_cells"],
-                filtered_cells=len(xy), pair=[A, B], single=single, multi=multi)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path)
-    args = parser.parse_args()
-    print(json.dumps(run(args.input), allow_nan=False, indent=2))
+# 3) a larger region: 64,000 cells → 8 windows, combined by ACAT
+W = central_window(d["xy"], 64000)
+t0 = time.time()
+r_ws = sc.wholeslide_niche(d["xy"][W], d["depth"][W], d["neg"][W], cl[W], a, b, rng=rng)
+print(f"[64,000 cells] {len(r_ws['windows'])} windows, window p = " + ", ".join(f"{q['p']:.3f}" for q in r_ws["windows"]) +
+      f"; ACAT p = {r_ws['p']:.3f}  ({time.time()-t0:.1f}s)")

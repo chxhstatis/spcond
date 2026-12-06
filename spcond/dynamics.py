@@ -1,50 +1,27 @@
-"""Niche dynamics across ordered grades: how does the neighbourhood of A cells (with respect to B) change from one grade
-to the next, beyond composition and technical gradients?
+"""Adjacent-grade transport of composition-adjusted A-cell neighbourhood distributions.
 
-1. **Adjusted neighbourhood state** of every A cell (3-vector): log((observed + 0.5) / (expected + 0.5)) counts of
-   other / A / B cells within 30 µm, where the expected counts sum the per-neighbour type probabilities of a multinomial
-   logistic model on depth, technical field T̂, T̂², depth×T̂ and the A / B fractions within 150 µm (the N3c covariates).
-2. **Quantisation**: k-means of all A-cell states into 8 states (n_init = 4); state distance = centre distance.
-3. **Grade distributions**: per grade the frequency of each state; ≥20 A cells per grade, otherwise missing.
-4. **Transport statistic**: entropic Sinkhorn between adjacent grades (regularisation 0.05 × median state distance,
-   400 iterations); W = sum of the adjacent-pair transport costs.
-5. **Null (interaction-invariant, fixed counts)**: H0 = the rule by which A depends on nearby B is the same in every grade.
-   A logistic model of "is A" among non-B cells, with coefficients shared by all grades (N3c covariates + linear and log
-   terms of the number of B within 30 µm), gives each non-B cell an A probability p. Each null draw keeps B, and within
-   every grade draws exactly the observed number of A cells without replacement, weighted by the odds p / (1 − p)
-   (Efraimidis–Spirakis). States are computed with the observed expected counts and assigned to the observed centres.
-   199 draws; p = (1 + #{null ≥ observed}) / 200.
-6. **Three layers of output**:
-   - global: is there any change between adjacent grades (step 5);
-   - states: frequency change of each state between each adjacent pair, standardised by the null (sd floored at the median
-     sd), family-wise controlled by the maximum |z|; **reported only when the global test is significant**;
-   - description (no p-value): for pairs with significant states, the three largest flows of the observed transport plan
-     from decreasing to increasing states; direction = Σ (frequency change × B coordinate of the state centre) over
-     significant states, positive = A cells sit in B-richer neighbourhoods.
-
-Benchmark (semi-synthetic; 13 development regions and 10 unused MERFISH sections): false-positive rate
-≤0.10 under constant niche, composition changing with grade, and a grade-correlated technical gradient, for band-shaped
-and patch-shaped grade maps (10/10 on the new sections); direction correct; non-monotone change detected (median 0.83,
-the monotone evolution test 0.02). Monotone changes: lower median power than `evolution_test` (0.61 / 0.52 vs 0.80 / 0.81),
-so use both. Split-type change (half closer, half farther) is not detectable (0.05). Benchmarked for 3 grades,
-regions of ≤8000 cells, 30 µm / 150 µm radii.
+Centres and expected counts are fitted once; inference is conditional on that fit. The
+primary test compares observed W with both tails of the sampled null about the pooled
+median. The historical upper-tail diagnostic is separate. State-level max-|z| tests
+are gated on the primary test; inferred flows describe neighbourhood states, not cells
+moving or progressing through tissue. Revised defaults require dataset-specific calibration.
 """
 import numpy as np
+from scipy.optimize import brentq, minimize
+from scipy.special import expit, logsumexp
 from sklearn.linear_model import LogisticRegression
 from sklearn.cluster import KMeans
-from .niche import collapse_labels
+from .niche import collapse_labels, _design
+from .context import zs
+from .evolution import p_two_sided, _bootstrap_ci
 
 N_GRADES = 3        # validated number of grades
 N_STATES = 8        # k-means states
 EPS_SK = 0.05       # Sinkhorn regularisation = EPS_SK × median distance between state centres
-N_ITER_SK = 400
+N_ITER_SK = 4000     # upper bound; stop once both marginals are within tolerance
+SK_TOL = 1e-5
 MIN_A = 20          # minimum A cells per grade
 N_NULL = 199
-
-
-def _zs(v):
-    """z-score that keeps the input dtype."""
-    return (v - np.mean(v)) / (np.std(v) + 1e-12)
 
 
 # ---------------------------------------------------------------- grade maps
@@ -59,15 +36,16 @@ def block_majority_grade(ctx, grade, n_grades=N_GRADES):
 
 
 # ---------------------------------------------------------------- states
-def neighbourhood_states(ctx, lab, technical):
+def neighbourhood_states(ctx, lab, technical, *, cov_geometry="annulus"):
     """Adjusted (and raw) neighbourhood states of A cells with ≥1 neighbour.
     Returns ia (indices of those A cells), adj (n_A × 3), raw (n_A × 3 neighbour fractions), Exp (n × 3 expected counts)."""
+    X = _design(ctx, lab, technical, "N3_comp" if technical is None else "N3c", cov_geometry)
+    return _states(ctx, lab, X)
+
+
+def _states(ctx, lab, X):
     oh = np.eye(3, dtype=np.float32)[lab]
     Obs = np.asarray(ctx.NB @ oh)
-    fa = np.asarray(ctx.NBreg @ (lab == 1).astype(np.float32)).ravel() / ctx.degreg
-    fb = np.asarray(ctx.NBreg @ (lab == 2).astype(np.float32)).ravel() / ctx.degreg
-    Th = technical
-    X = np.column_stack([ctx.lDc, Th, Th**2, ctx.lDc * Th, _zs(fa), _zs(fb)])
     m = LogisticRegression(max_iter=300, C=10.0).fit(X, lab)
     P = np.zeros((ctx.n, 3)); P[:, m.classes_] = m.predict_proba(X)
     Exp = np.asarray(ctx.NB @ P)
@@ -77,22 +55,148 @@ def neighbourhood_states(ctx, lab, technical):
     return ia, adj, raw, Exp
 
 
-def quantize_states(Z, rng, n_states=N_STATES):
-    """k-means into `n_states` states; returns labels, centres, centre-distance matrix."""
-    km = KMeans(n_clusters=n_states, n_init=4, random_state=int(rng.integers(1 << 30))).fit(Z)
+def quantize_states(Z, rng=0, n_states=N_STATES):
+    """Deterministic-for-seed k-means; returns labels, centres and their distances."""
+    rng = np.random.default_rng(0 if rng is None else rng)
+    km = KMeans(n_clusters=n_states, n_init=20, random_state=int(rng.integers(1 << 30))).fit(Z)
     C = np.sqrt(((km.cluster_centers_[:, None, :] - km.cluster_centers_[None, :, :])**2).sum(-1))
     return km.labels_, km.cluster_centers_, C
 
 
 # ---------------------------------------------------------------- transport
-def sinkhorn(a, b, C, eps_frac=EPS_SK, n_iter=N_ITER_SK):
-    """Batched entropic optimal transport. a, b: (batch, M) distributions. Returns (transport costs, plans)."""
-    eps = eps_frac * np.median(C[C > 0]); K = np.exp(-C / eps)
-    u = np.ones_like(a); v = np.ones_like(b)
-    for _ in range(n_iter):
-        u = a / (v @ K.T + 1e-300); v = b / (u @ K + 1e-300)
-    pi = u[:, :, None] * K[None] * v[:, None, :]
-    return (pi * C[None]).sum((1, 2)), pi
+def _refine_entropic_plan(a, b, logK, log_v, tol, maxiter):
+    """Warm-start trust-region Newton on the same entropic dual (not unregularised OT)."""
+    rows, cols = a > 0, b > 0
+    ar, bc = a[rows], b[cols]
+    # Eliminate the row multipliers analytically. A row softmax times ar then
+    # satisfies that marginal at every step. Remove the constant column gauge.
+    warm = logK[np.ix_(rows, cols)] + log_v[cols]
+    warm -= logsumexp(warm, axis=1, keepdims=True)
+    free = np.arange(len(bc)) != np.argmax(bc)
+
+    def conditional(x):
+        logits = warm.copy()
+        logits[:, free] += x
+        norm = logsumexp(logits, axis=1)
+        return norm, np.exp(logits - norm[:, None])
+
+    def dual(x):
+        norm, P = conditional(x)
+        return ar @ norm - bc[free] @ x, (ar @ P - bc)[free]
+
+    def hessian(x):
+        _, P = conditional(x)
+        H = -(P.T * ar) @ P
+        # Laplacian form avoids subtracting nearly equal diagonal terms when
+        # rows put almost all mass on one state (the ill-conditioned case).
+        np.fill_diagonal(H, 0.)
+        np.fill_diagonal(H, -H.sum(1))
+        return H[np.ix_(free, free)]
+
+    delta = np.zeros(free.sum())
+    nit = 0
+    if delta.size:
+        fit = minimize(dual, delta, jac=True, hess=hessian, method="trust-exact",
+                       options=dict(gtol=tol / (2*len(bc)), maxiter=maxiter))
+        delta, nit = fit.x, fit.nit
+    plan = np.zeros_like(logK)
+    plan[np.ix_(rows, cols)] = ar[:, None] * conditional(delta)[1]
+    residual = max(np.max(np.abs(plan.sum(1) - a)), np.max(np.abs(plan.sum(0) - b)))
+    return plan, residual, nit
+
+
+def sinkhorn(a, b, C, eps_frac=EPS_SK, n_iter=N_ITER_SK, *, tol=SK_TOL, return_diagnostics=False):
+    """Balanced entropic OT; stop on the maximum absolute row/column marginal error.
+
+    Stalled scalings use the remainder of the n_iter budget for log-dual Newton
+    refinement at identical regularisation. Returns (cost, plan); failure raises
+    RuntimeError. With return_diagnostics=True a third dict reports marginal errors
+    before/after refinement and failed costs/plans are NaN.
+    """
+    a, b, C = (np.asarray(z, float) for z in (a, b, C))
+    if (a.ndim != 2 or b.shape != a.shape or C.shape != (a.shape[1], a.shape[1])
+            or not all(np.isfinite(z).all() and (z >= 0).all() for z in (a, b, C))
+            or not all(np.allclose(z.sum(1), 1, atol=1e-7, rtol=0) for z in (a, b))):
+        raise ValueError("need finite probability rows in a, b and a matching nonnegative cost matrix")
+    if eps_frac <= 0 or not np.isfinite(eps_frac) or n_iter < 1 or not np.isfinite(tol) or tol <= 0:
+        raise ValueError("eps_frac, n_iter and tol must be positive")
+    distances = C[C > 0]
+    iterations = 0
+    refined = np.zeros(len(a), bool)
+    before = np.zeros(len(a))
+    max_newton = min(80, n_iter // 4)
+    max_scaling = n_iter - max_newton
+    used_newton = 0
+    if not len(distances):
+        pi = a[:, :, None] * b[:, None, :]
+        residual = np.maximum(np.abs(pi.sum(2) - a).max(1), np.abs(pi.sum(1) - b).max(1))
+    else:
+        logK = -C / (eps_frac * np.median(distances))
+        active = np.arange(len(a))
+        pi = np.empty((len(a), *C.shape))
+        residual = np.empty(len(a))
+        # Near-disconnected kernels underflow in ordinary scaling; zero histogram bins
+        # have log mass -inf and stay exactly zero in either implementation.
+        logarithmic = logK.min() < -500
+        if logarithmic:
+            with np.errstate(divide="ignore"):
+                la, lb = np.log(a), np.log(b)
+            lv = np.zeros_like(b)
+        else:
+            K, v = np.exp(logK), np.ones_like(b)
+        for iterations in range(1, max_scaling + 1):
+            check = iterations % 10 == 0 or iterations == max_scaling
+            if logarithmic:
+                lu = la - logsumexp(lv[:, None, :] + logK, axis=2)
+                lv = lb - logsumexp(lu[:, :, None] + logK, axis=1)
+                if check:
+                    plan = np.exp(lu[:, :, None] + logK + lv[:, None, :])
+            else:
+                u = a / (v @ K.T)
+                v = b / (u @ K)
+                if check:
+                    plan = u[:, :, None] * K * v[:, None, :]
+            if check:
+                error = np.maximum(np.abs(plan.sum(2) - a).max(1), np.abs(plan.sum(1) - b).max(1))
+                done = error <= tol
+                if iterations == max_scaling:
+                    if max_newton:
+                        for j in np.flatnonzero(~done):
+                            dst = active[j]
+                            refined[dst], before[dst] = True, error[j]
+                            if logarithmic:
+                                log_v = lv[j]
+                            else:
+                                with np.errstate(divide="ignore"):
+                                    log_v = np.log(v[j])
+                            candidate, err, nit = _refine_entropic_plan(a[j], b[j], logK, log_v, tol, max_newton)
+                            if err < error[j]:
+                                plan[j], error[j] = candidate, err
+                            used_newton = max(used_newton, nit)
+                    done[:] = True
+                if done.any():
+                    dest = active[done]
+                    pi[dest] = plan[done]
+                    residual[dest] = error[done]
+                    if done.all():
+                        break
+                    # Freeze each converged plan rather than changing it until the *batch*
+                    # converges. Identical histograms get the same stopping rule in every batch.
+                    keep = ~done
+                    active, a, b = active[keep], a[keep], b[keep]
+                    if logarithmic:
+                        la, lb, lv = la[keep], lb[keep], lv[keep]
+                    else:
+                        v = v[keep]
+    ok = np.isfinite(residual) & (residual <= tol)
+    if not ok.all():
+        if not return_diagnostics:
+            raise RuntimeError(f"Sinkhorn marginal residual exceeds {tol:g} after {iterations+used_newton} iterations")
+        pi[~ok] = np.nan
+    costs = (pi * C).sum((1, 2))
+    return ((costs, pi, dict(residual=residual, converged=ok, iterations=iterations+used_newton, tolerance=tol,
+                             refined=refined, pre_refinement_residual=before))
+            if return_diagnostics else (costs, pi))
 
 
 def grade_histograms(S, cl, n_grades=N_GRADES, n_states=N_STATES):
@@ -104,14 +208,32 @@ def grade_histograms(S, cl, n_grades=N_GRADES, n_states=N_STATES):
     return np.array(H), np.array(N)
 
 
-def transport_from_histograms(H, N, C, keep_pi=False, min_a=MIN_A):
-    """H: (G, batch, M); N: (G, batch). W = sum of adjacent-grade transport costs; NaN if a grade has < min_a A cells."""
-    W = np.zeros(H.shape[1]); PI = []
-    for g in range(H.shape[0] - 1):
-        w, pi = sinkhorn(H[g], H[g + 1], C); W += w
-        if keep_pi: PI.append(pi)
-    W[(N < min_a).any(0)] = np.nan
-    return W, PI
+def transport_from_histograms(H, N, C, keep_pi=False, min_a=MIN_A, *, return_diagnostics=False):
+    """Sum adjacent-grade costs; undersupported or unconverged draws cannot produce a statistic."""
+    G, B, M = H.shape
+    use = (N >= min_a).all(0)
+    W = np.where(use, 0., np.nan)
+    PI = []
+    worst = np.full(B, np.nan)
+    worst[use] = 0
+    n_refined, max_before = 0, 0.
+    for g in range(G - 1):
+        if keep_pi:
+            plans = np.full((B, M, M), np.nan)
+        if use.any():
+            w, pi, diag = sinkhorn(H[g, use], H[g + 1, use], C, return_diagnostics=True)
+            W[use] += w
+            worst[use] = np.maximum(worst[use], diag["residual"])
+            n_refined += int(diag["refined"].sum())
+            max_before = max(max_before, float(diag["pre_refinement_residual"].max()))
+            if keep_pi:
+                plans[use] = pi
+        if keep_pi:
+            PI.append(plans)
+    diag = dict(n_failed=int((use & ~np.isfinite(W)).sum()), n_unsupported=int((~use).sum()),
+                tolerance=SK_TOL, max_residual=float(np.max(worst[use])) if use.any() else np.nan,
+                n_refined_pairs=n_refined, max_pre_refinement_residual=max_before)
+    return (W, PI, diag) if return_diagnostics else (W, PI)
 
 
 def transport_statistic(S, cl, C, n_grades=N_GRADES, n_states=N_STATES, keep_pi=False, min_a=MIN_A):
@@ -120,44 +242,79 @@ def transport_statistic(S, cl, C, n_grades=N_GRADES, n_states=N_STATES, keep_pi=
 
 
 # ---------------------------------------------------------------- null model
-def fit_interaction_invariant(ctx, lab, technical):
-    """Logistic model of 'is A' among non-B cells, coefficients shared by all grades.
-    Covariates: N3c covariates + linear and log terms of the number of B within 30 µm. Returns (p_A, non-B mask)."""
-    Th = technical
-    nb = np.asarray(ctx.NB @ (lab == 2).astype(np.float32)).ravel()
-    fa = np.asarray(ctx.NBreg @ (lab == 1).astype(np.float32)).ravel() / ctx.degreg
-    fb = np.asarray(ctx.NBreg @ (lab == 2).astype(np.float32)).ravel() / ctx.degreg
-    X = np.column_stack([ctx.lDc, Th, Th**2, ctx.lDc * Th, _zs(fa), _zs(fb), _zs(nb), _zs(np.log1p(nb))])
-    nonB = lab != 2
-    m = LogisticRegression(max_iter=300, C=10.0).fit(X[nonB], (lab[nonB] == 1).astype(int))
-    pA = np.zeros(ctx.n); pA[nonB] = m.predict_proba(X[nonB])[:, 1]
+def fit_interaction_invariant(ctx, lab, technical, *, cov_geometry="annulus"):
+    """P(A | non-B), non-B mask under grade-shared association with local B density."""
+    X = _design(ctx, lab, technical, "N3_comp" if technical is None else "N3c", cov_geometry)
+    eta, nonB = _interaction_logits(ctx, lab, X)
+    pA = np.zeros(ctx.n)
+    if (lab == 1).any():
+        pA[nonB] = expit(eta[nonB]) if (lab == 0).any() else 1.
     return pA, nonB
 
 
-def _gumbel_pick(w, idx, k, rng):
-    """k items of idx without replacement, weighted by w (Efraimidis–Spirakis; same law as sequential weighted draws)."""
-    if k <= 0: return idx[:0]
-    key = -np.log(rng.random(len(idx))) / np.maximum(w[idx], 1e-300)
-    return idx[np.argpartition(key, k - 1)[:k]] if k < len(idx) else idx
+def _interaction_logits(ctx, lab, X):
+    nonB = lab != 2
+    eta = np.zeros(ctx.n)
+    if (lab == 0).any() and (lab == 1).any():
+        nb = np.asarray(ctx.NB @ (lab == 2).astype(np.float32)).ravel()
+        design = np.column_stack((X, zs(nb), zs(np.log1p(nb))))[nonB]
+        fit = LogisticRegression(max_iter=300, C=10.).fit(design, lab[nonB] == 1)
+        eta[nonB] = fit.decision_function(design)
+    return eta, nonB
+
+
+def _calibrated_probs(eta, k):
+    """Bernoulli probabilities whose sum is k; does NOT condition on the realized count."""
+    if k == 0 or k == len(eta):
+        return np.full(len(eta), float(k > 0))
+    target = np.log(k / (len(eta) - k))
+    lo, hi = target - eta.max() - 1., target - eta.min() + 1.
+    delta = brentq(lambda x: expit(eta + x).sum() - k, lo, hi)
+    return expit(eta + delta)
+
+
+def _grade_drawer(lab, eta, nonB, grade, n_grades, sampler):
+    base = lab.copy()
+    base[nonB] = 0
+    groups = []
+    for g in range(n_grades):
+        idx = np.flatnonzero(nonB & (grade == g))
+        k = int((lab[idx] == 1).sum())
+        score = eta[idx] if sampler == "fixed_count" else _calibrated_probs(eta[idx], k)
+        groups.append((idx, k, score))
+
+    def draw(rng):
+        ld = base.copy()
+        for idx, k, score in groups:
+            if not k:
+                continue
+            if k == len(idx):
+                chosen = idx
+            elif sampler == "fixed_count":
+                # Gumbel top-k: sequential sampling proportional to odds (not conditional logistic).
+                chosen = idx[np.argpartition(score + rng.gumbel(size=len(idx)), -k)[-k:]]
+            else:
+                chosen = idx[rng.random(len(idx)) < score]
+            ld[chosen] = 1
+        return ld
+    return draw
 
 
 def draw_fixed_count(lab, pA, nonB, grade, rng, n_grades=N_GRADES):
-    """One null labelling: B kept; in every grade exactly the observed number of A cells, drawn among non-B cells of that
-    grade without replacement with weights p / (1 − p)."""
-    ld = lab.copy(); ld[ld == 1] = 0
-    odds = pA / np.maximum(1 - pA, 1e-12)
-    for g in range(n_grades):
-        idx = np.where(nonB & (grade == g))[0]; k = int(((lab == 1) & (grade == g)).sum())
-        ld[_gumbel_pick(odds, idx, k, rng)] = 1
-    return ld
+    """Historical fixed-count sequential odds sampler, not an exact conditional-logistic draw."""
+    p = np.clip(pA, np.finfo(float).tiny, 1 - np.finfo(float).eps)
+    draw = _grade_drawer(lab, np.log(p) - np.log1p(-p), nonB, grade, n_grades, "fixed_count")
+    return draw(rng)
 
 
-def null_histograms(ctx, ld, Exp, cen, grade, n_grades=N_GRADES, n_states=N_STATES):
+def null_histograms(ctx, ld, Exp, cen, grade, n_grades=N_GRADES, n_states=N_STATES, *, include_homotypic=True):
     """States of a null labelling (with the observed expected counts), assigned to the observed centres; per-grade
     state distribution (G, M) and A counts (G,)."""
     Obs = np.asarray(ctx.NB @ np.eye(3, dtype=np.float32)[ld])
     ia = np.where((ld == 1) & (ctx.deg > 0))[0]
     Z = np.log((Obs[ia] + 0.5) / (Exp[ia] + 0.5))
+    if not include_homotypic:
+        Z = Z[:, [0, 2]]
     cl = ((Z[:, None, :] - cen[None]) ** 2).sum(-1).argmin(1); st = grade[ia]
     H = np.zeros((n_grades, n_states)); N = np.zeros(n_grades)
     for g in range(n_grades):
@@ -181,12 +338,16 @@ def state_changes(W_obs, W_null, H_null, PI_obs, cl, cen, st_obs, alpha=0.05, n_
     for g in range(n_grades - 1):
         dO.append(Ho[g + 1] - Ho[g]); dN.append(H_null[g + 1] - H_null[g])
     dO = np.concatenate(dO); dN = np.concatenate(dN, 1)
-    mu = np.nanmean(dN, 0); sd = np.nanstd(dN, 0); sd = np.maximum(sd, np.nanmedian(sd))
-    zO = (dO - mu) / sd; zN = (dN - mu) / sd
-    mx = np.nanmax(np.abs(zN), 1); padj = np.array([(np.sum(mx >= abs(z)) + 1) / (len(mx) + 1) for z in zO])
-    glob_sig = bool(p_upper(W_obs, W_null) < alpha)
+    mu = np.mean(dN, 0); sd = np.std(dN, 0); sd = np.maximum(sd, np.median(sd))
+    # With zero null variance, identical observations have z=0; a genuine difference is extreme.
+    zO = np.divide(dO - mu, sd, out=np.zeros_like(mu), where=sd > 0)
+    fixed_diff = (sd == 0) & (dO != mu)
+    zO[fixed_diff] = np.copysign(np.inf, dO[fixed_diff] - mu[fixed_diff])
+    zN = np.divide(dN - mu, sd, out=np.zeros_like(dN), where=sd > 0)
+    mx = np.max(np.abs(zN), 1); padj = np.array([(np.sum(mx >= abs(z)) + 1) / (len(mx) + 1) for z in zO])
+    glob_sig = bool(p_two_sided(W_obs, W_null) < alpha)
     sig_raw = np.where(padj < alpha)[0]; sig_idx = sig_raw if glob_sig else np.array([], int)
-    cB = cen[:, 2]; up = [k for k in sig_idx if zO[k] > 0]; dn = [k for k in sig_idx if zO[k] < 0]
+    cB = cen[:, -1]; up = [k for k in sig_idx if zO[k] > 0]; dn = [k for k in sig_idx if zO[k] < 0]
     dir_g = [float(sum(dO[k] * cB[k % M] for k in sig_idx if k // M == g)) if any(k // M == g for k in sig_idx) else np.nan
              for g in range(n_grades - 1)]
     dirB = float(np.nansum(dir_g)) if len(sig_idx) else np.nan
@@ -202,8 +363,9 @@ def state_changes(W_obs, W_null, H_null, PI_obs, cl, cen, st_obs, alpha=0.05, n_
                                 decreasing=[dict(state=int(a), B=float(cB[a]), change=float(dO[g * M + a])) for a in dng],
                                 top_flows=[dict(source=int(a), target=int(b), source_B=float(cB[a]), target_B=float(cB[b]),
                                                 mass=float(m)) for m, a, b in fl]))
+    significant = set(sig_idx)
     table = [dict(pair=(k // M, k // M + 1), state=int(k % M), centre=cen[k % M].tolist(), change=float(dO[k]),
-                  z=float(zO[k]), p_fwer=float(padj[k]), significant=bool(k in set(sig_idx.tolist())))
+                  z=float(zO[k]), p_fwer=float(padj[k]), significant=k in significant)
              for k in range(len(dO))]
     return dict(n_significant_ungated=int(len(sig_raw)), n_significant=int(len(sig_idx)), n_increasing=len(up),
                 n_decreasing=len(dn), direction_B=dirB, direction_B_by_pair=dir_g, transitions=transitions, table=table)
@@ -221,9 +383,26 @@ def describe(changes):
     return " | ".join(out)
 
 
+def _bootstrap_histograms(ctx, ia, grade, cl, n_grades, n_states, n_boot, rng):
+    """Bootstrap grade/state contributions by spatial block, holding the fitted states fixed."""
+    _, tile = np.unique(ctx.block_id, return_inverse=True)
+    nb = int(tile.max() + 1)
+    idx = (tile[ia]*n_grades + grade[ia])*n_states + cl
+    counts = np.bincount(idx, minlength=nb*n_grades*n_states).reshape(nb, -1)
+    draws = np.empty((n_boot, n_grades*n_states))
+    for i in range(n_boot):
+        w = np.bincount(rng.integers(nb, size=nb), minlength=nb)
+        draws[i] = w @ counts
+    h = draws.reshape(n_boot, n_grades, n_states).transpose(1, 0, 2)
+    n = h.sum(-1)
+    h /= np.maximum(n[:, :, None], 1)
+    return h, n
+
+
 # ---------------------------------------------------------------- high-level API
 def dynamics_test(ctx, labels, grade, a=1, b=2, technical=None, n_null=N_NULL, rng=None, collapse=True,
-                  n_grades=N_GRADES, alpha=0.05, return_null=False):
+                  n_grades=N_GRADES, alpha=0.05, return_null=False, *, include_homotypic=True,
+                  reverse=False, sampler="fixed_count", cov_geometry="annulus", n_boot=200):
     """How does the A–B niche change between adjacent grades?
 
     Parameters
@@ -232,34 +411,92 @@ def dynamics_test(ctx, labels, grade, a=1, b=2, technical=None, n_null=N_NULL, r
     labels : per-cell labels; A and B given by `a`, `b` (collapse=False if already 0/1/2).
     grade : per-cell grade 0 … n_grades−1 (e.g. from a pathology annotation; `block_majority_grade` reproduces the
         150 µm block map used in validation). Validated for 3 grades.
-    technical : technical field T̂ (ctx.technical_field(neg_counts)); required.
-    Returns dict with the global test (statistic, p), per-grade A counts, state centres, and the layer-2/3 results
-    (`changes`; only significant states are reported, and only when the global p < alpha).
+    technical : T_hat or None for a depth-and-composition adjustment without probes.
+    include_homotypic : if False drop the explicit anchor-type state coordinate in observed
+        AND null neighbourhoods. This is an ablation, not removal of all compositional dependence.
+    reverse : swap anchor and target labels throughout; grades remain in their supplied order.
+    sampler : "fixed_count" is sequential odds-weighted sampling; "calibrated_bernoulli"
+        shifts the logits in each grade to reproduce its count in expectation, not exactly.
+    cov_geometry : "annulus" excludes the outcome disk; "disk" is a sensitivity comparison.
+    n_boot : block resamples for approximate marginal 95% effect intervals for W and state
+        frequency differences, conditional on observed neighbourhoods, fitted model and centres.
+    p and p_two_sided are the primary Monte Carlo test. p_upper_legacy is a separate
+    upper-tail diagnostic. Neither is an exact conditional-logistic p-value.
     """
-    if technical is None:
-        raise ValueError("dynamics_test needs the technical field (ctx.technical_field(neg_counts))")
-    rng = np.random.default_rng() if rng is None else rng
-    lab = collapse_labels(labels, a, b) if collapse else np.asarray(labels, np.int8)
-    grade = np.asarray(grade, int)
-    if grade.min() < 0 or grade.max() >= n_grades:
-        raise ValueError(f"grade must be integers in 0 … {n_grades - 1}")
-    ia, adj, raw, Exp = neighbourhood_states(ctx, lab, technical)
-    st_obs = grade[ia]; nA_g = np.bincount(st_obs, minlength=n_grades)
-    cl, cen, C = quantize_states(adj, rng)
-    Wo, PIo = transport_statistic(st_obs[None], cl, C, n_grades, N_STATES, keep_pi=True)
-    out = dict(statistic=float(Wo[0]), p=np.nan, n_A_by_grade=nA_g.tolist(), centres=cen, null_model="interaction-invariant, fixed counts",
-               changes=None)
-    if not np.isfinite(Wo[0]):
-        out["note"] = f"a grade has fewer than {MIN_A} A cells with neighbours"
+    if sampler not in ("fixed_count", "calibrated_bernoulli"):
+        raise ValueError("unknown grade sampler")
+    if cov_geometry not in ("annulus", "disk"):
+        raise ValueError("cov_geometry must be 'annulus' or 'disk'")
+    if n_grades < 2 or n_null < 1 or n_boot < 0 or not 0 < alpha < 1:
+        raise ValueError("invalid grade, null draw, bootstrap count or alpha")
+    rng = np.random.default_rng(0 if rng is None else rng)
+    lab = collapse_labels(labels, a, b) if collapse else np.asarray(labels)
+    if lab.shape != (ctx.n,) or not np.isin(lab, [0, 1, 2]).all() or (collapse and a == b):
+        raise ValueError("need distinct A/B labels and a cell-aligned 0/1/2 encoding")
+    lab = lab.astype(np.int8, copy=False)
+    if reverse:
+        lab = np.array([0, 2, 1], np.int8)[lab]
+    grade = np.asarray(grade)
+    if grade.shape != (ctx.n,) or not np.isin(grade, np.arange(n_grades)).all():
+        raise ValueError(f"grade must be integers in 0 … {n_grades - 1}, one per cell")
+    grade = grade.astype(int, copy=False)
+    nA_g = np.bincount(grade[(lab == 1) & (ctx.deg > 0)], minlength=n_grades)
+    mode = "N3_comp" if technical is None else "N3c"
+    out = dict(statistic=np.nan, effect=np.nan, effect_ci=(np.nan, np.nan), p=np.nan, p_two_sided=np.nan,
+               p_upper_legacy=np.nan, n_A_by_grade=nA_g.tolist(), centres=None, changes=None,
+               direction="B_to_A" if reverse else "A_to_B", include_homotypic=include_homotypic,
+               state_dimensions=["other", "anchor", "target"] if include_homotypic else ["other", "target"],
+               null_model=f"interaction-invariant, {sampler}", sampler=sampler, cov_geometry=cov_geometry,
+               adjustment=mode, n_null=n_null, n_null_valid=0, n_boot=n_boot, n_boot_valid=0, sinkhorn={},
+               p_method="two-sided Monte Carlo, pooled median", ci_method="spatial-block percentile; fixed states")
+    if np.any(nA_g < MIN_A) or not (lab == 2).any():
+        out["note"] = f"missing target or fewer than {MIN_A} non-isolated anchors in a grade"
         return out
-    pA, nonB = fit_interaction_invariant(ctx, lab, technical)
-    HN = [null_histograms(ctx, draw_fixed_count(lab, pA, nonB, grade, rng, n_grades), Exp, cen, grade, n_grades)
-          for _ in range(n_null)]
-    Hn = np.stack([h for h, _ in HN], 1); Nn = np.stack([m for _, m in HN], 1)
-    Wn, _ = transport_from_histograms(Hn, Nn, C)
-    out["p"] = p_upper(Wo[0], Wn)
-    out["changes"] = state_changes(Wo[0], Wn, Hn, PIo, cl, cen, st_obs, alpha, n_grades)
-    out["description"] = describe(out["changes"])
+    X = _design(ctx, lab, technical, mode, cov_geometry)
+    ia, adj, raw, Exp = _states(ctx, lab, X)
+    if not include_homotypic:
+        adj = adj[:, [0, 2]]
+        raw = raw[:, [0, 2]]
+    st_obs = grade[ia]
+    cl, cen, C = quantize_states(adj, rng)
+    Ho, No = grade_histograms(st_obs[None], cl, n_grades)
+    Wo, PIo, obs_diag = transport_from_histograms(Ho, No, C, keep_pi=True, return_diagnostics=True)
+    out.update(statistic=Wo[0], effect=Wo[0], centres=cen)
+    out["sinkhorn"]["observed"] = obs_diag
+    if not np.isfinite(Wo[0]):
+        out["note"] = "observed Sinkhorn plan failed its marginal residual check"
+        return out
+    eta, nonB = _interaction_logits(ctx, lab, X)
+    draw = _grade_drawer(lab, eta, nonB, grade, n_grades, sampler)
+    Hn = np.empty((n_grades, n_null, N_STATES)); Nn = np.empty((n_grades, n_null))
+    for i in range(n_null):
+        Hn[:, i], Nn[:, i] = null_histograms(ctx, draw(rng), Exp, cen, grade, n_grades,
+                                              include_homotypic=include_homotypic)
+    Wn, _, null_diag = transport_from_histograms(Hn, Nn, C, return_diagnostics=True)
+    out["sinkhorn"]["null"] = null_diag
+    valid = np.isfinite(Wn)
+    out["n_null_valid"] = int(valid.sum())
+    if valid.any() and not null_diag["n_failed"]:
+        out["p"] = out["p_two_sided"] = p_two_sided(Wo[0], Wn)
+        out["p_upper_legacy"] = p_upper(Wo[0], Wn)
+        out["changes"] = state_changes(Wo[0], Wn[valid], Hn[:, valid], PIo, cl, cen, st_obs, alpha, n_grades)
+        out["description"] = describe(out["changes"])
+    else:
+        out["note"] = "unsupported null sample or failed numerical convergence; p-value withheld"
+    change_ci = np.full((2, n_grades-1, N_STATES), np.nan)
+    if n_boot and len(ctx.blocks) > 1:
+        Hb, Nb = _bootstrap_histograms(ctx, ia, grade, cl, n_grades, N_STATES, n_boot, rng)
+        Wb, _, boot_diag = transport_from_histograms(Hb, Nb, C, return_diagnostics=True)
+        out["sinkhorn"]["bootstrap"] = boot_diag
+        ci, out["n_boot_valid"] = _bootstrap_ci(Wb)
+        if not boot_diag["n_failed"]:
+            out["effect_ci"] = ci
+        supported = (Nb >= MIN_A).all(0)
+        if supported.sum() >= 2:
+            change_ci = np.quantile(np.diff(Hb[:, supported], axis=0), [.025, .975], axis=1)
+    if out["changes"] is not None:
+        for row in out["changes"]["table"]:
+            row["change_ci"] = tuple(change_ci[:, row["pair"][0], row["state"]])
     if return_null:
         out["null"] = Wn
         out["_internals"] = dict(ia=ia, adj=adj, raw=raw, Exp=Exp, cl=cl, C=C, H_null=Hn, N_null=Nn)
