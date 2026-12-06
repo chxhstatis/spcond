@@ -3,6 +3,7 @@ message: "If you use spcond in your research, please cite this software and the 
 type: software
 title: "spcond: Conditional spatial inference for cellular micro-niches in imaging-based spatial transcriptomics"
 version: "0.4.0"
+doi: 10.5281/zenodo.24887628
 date-released: "2026-12-06"
 license: MIT
 repository-code: "https://github.com/chxhstatis/spcond"

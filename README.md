@@ -1,5 +1,7 @@
 # spcond 0.4.0 — Conditional spatial inference for cellular micro-niches
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24887628.svg)](https://doi.org/10.5281/zenodo.24887628)
+
 Test whether labels are preferentially near each other after conditioning on broader tissue composition, per-cell detection depth, and an adaptively pooled non-target assay field. A positive result reflects conditional spatial association, not cell–cell signaling or physical contact.
 
 ## Install and test
